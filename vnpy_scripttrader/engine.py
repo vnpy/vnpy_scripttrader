@@ -8,7 +8,7 @@ from collections.abc import Callable
 from collections.abc import Sequence
 from pathlib import Path
 from datetime import datetime
-from threading import Thread
+from threading import Lock, Thread, current_thread
 
 from pandas import DataFrame
 
@@ -48,6 +48,7 @@ class ScriptEngine(BaseEngine):
 
         self.strategy_active: bool = False
         self.strategy_thread: Thread | None = None
+        self._strategy_lock = Lock()
 
         self.datafeed: BaseDatafeed = get_datafeed()
 
@@ -61,18 +62,19 @@ class ScriptEngine(BaseEngine):
             self.write_log("数据服务初始化成功")
 
     def close(self) -> None:
-        """关闭引擎时停止脚本并等待策略线程退出。"""
-        self.stop_strategy()
+        """通知脚本停止，最多等待半秒，避免阻塞后续网关关闭。"""
+        self._stop_strategy(timeout=0.5)
 
     def start_strategy(self, script_path: str) -> None:
         """运行策略线程中的策略方法"""
-        if self.strategy_active:
-            return
-        self.strategy_active = True
+        with self._strategy_lock:
+            # 收到停止信号的脚本可能仍在运行，不能用新线程覆盖它。
+            if self.strategy_active or (self.strategy_thread and self.strategy_thread.is_alive()):
+                return
 
-        self.strategy_thread = Thread(
-            target=self.run_strategy, args=(script_path,))
-        self.strategy_thread.start()
+            self.strategy_active = True
+            self.strategy_thread = Thread(target=self.run_strategy, args=(script_path,))
+            self.strategy_thread.start()
 
         self.write_log("策略交易脚本启动")
 
@@ -94,13 +96,27 @@ class ScriptEngine(BaseEngine):
 
     def stop_strategy(self) -> None:
         """停止运行中的策略"""
-        if not self.strategy_active:
-            return
-        self.strategy_active = False
+        self._stop_strategy(timeout=None)
 
-        if self.strategy_thread:
-            self.strategy_thread.join()
-        self.strategy_thread = None
+    def _stop_strategy(self, timeout: float | None) -> None:
+        """请求停止脚本，确认线程退出后再清理引用。"""
+        with self._strategy_lock:
+            self.strategy_active = False
+            thread: Thread | None = self.strategy_thread
+
+        # 脚本也可以主动关闭引擎，等待线程时不能持锁或等待自身。
+        if thread is None or thread is current_thread():
+            return
+
+        thread.join(timeout)
+        if thread.is_alive():
+            self.write_log("等待脚本停止超时，策略线程仍在运行")
+            return
+
+        with self._strategy_lock:
+            if self.strategy_thread is not thread:
+                return
+            self.strategy_thread = None
 
         self.write_log("策略交易脚本停止")
 

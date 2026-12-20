@@ -1,5 +1,6 @@
 from typing import cast
 from threading import Event, Thread
+from unittest.mock import patch
 
 from vnpy.event import EventEngine
 from vnpy.trader.constant import Direction, Exchange, Product
@@ -135,3 +136,61 @@ class TestScriptShutdown:
             engine.strategy_active = False
             wait_event.set()
             worker.join(timeout=1)
+
+    def test_close_times_out_without_replacing_a_live_script(self) -> None:
+        engine: ScriptEngine = ScriptEngine(
+            cast(MainEngine, FakeMainEngine(None)),
+            cast(EventEngine, FakeEventEngine()),
+        )
+        started: Event = Event()
+        release: Event = Event()
+
+        def wait_for_release(script_path: str) -> None:
+            started.set()
+            release.wait(3)
+
+        with patch.object(engine, "run_strategy", wait_for_release):
+            engine.start_strategy("blocked.py")
+            worker: Thread | None = engine.strategy_thread
+            assert worker is not None
+            try:
+                assert started.wait(1)
+                engine.close()
+                assert not engine.strategy_active
+                assert worker.is_alive()
+                assert engine.strategy_thread is worker
+
+                engine.start_strategy("another.py")
+                assert engine.strategy_thread is worker
+            finally:
+                release.set()
+                worker.join(timeout=1)
+                engine.close()
+
+        assert not worker.is_alive()
+        assert engine.strategy_thread is None
+
+    def test_script_can_close_its_own_engine(self) -> None:
+        engine: ScriptEngine = ScriptEngine(
+            cast(MainEngine, FakeMainEngine(None)),
+            cast(EventEngine, FakeEventEngine()),
+        )
+        closed: Event = Event()
+        errors: list[RuntimeError] = []
+
+        def close_from_script(script_path: str) -> None:
+            try:
+                engine.close()
+            except RuntimeError as exc:
+                errors.append(exc)
+            finally:
+                closed.set()
+
+        with patch.object(engine, "run_strategy", close_from_script):
+            engine.start_strategy("self_close.py")
+            assert closed.wait(1)
+            assert not errors
+            assert not engine.strategy_active
+
+        engine.close()
+        assert engine.strategy_thread is None
